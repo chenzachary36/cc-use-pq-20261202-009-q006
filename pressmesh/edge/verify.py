@@ -16,6 +16,10 @@ def confirmed_packet(row, code, epoch, key):
             or not batch["from_seq"] <= signed["applied_from"] <= batch["through"]
             or not batch["at"] - packet.SKEW <= signed["at"] < batch["until"]):
         raise ValueError("批次不匹配")
+    if "manifest" in signed:
+        expected_manifest = packet.build_manifest(batch["frames"], signed["applied_from"])
+        if signed["manifest"] != expected_manifest:
+            raise ValueError("签收清单不匹配")
     return batch, signed
 
 
@@ -59,7 +63,7 @@ def inspect(db, config):
                     or digest != row["digest"] or from_delivery.get(row["seq"]) != frame):
                 issues.append({"seq": row["seq"], "reason": "chain"})
             value = frame["item"]
-            if value is not None:
+            if value is not None and value["kind"] in ("show", "hide"):
                 if value["kind"] == "hide":
                     expected.pop(value["story"], None)
                 else:
@@ -74,8 +78,31 @@ def inspect(db, config):
             issues.append({"reason": "lease"})
     elif last or from_delivery:
         issues.append({"reason": "head"})
-    current = {row["story"]: dict(row) for row in db.execute("SELECT * FROM shelf")}
+    current = {row["story"]: {**dict(row), "refs": parse(row["refs"])}
+               for row in db.execute("SELECT * FROM shelf")}
     if current != expected:
         issues.append({"reason": "projection"})
+    cite_expected = {}
+    for row in db.execute("SELECT * FROM seen ORDER BY seq"):
+        try:
+            frame = parse(row["item"])
+            value = frame["item"]
+            if value is None or value["kind"] not in ("ref-show", "ref-deny", "ref-hide"):
+                continue
+            key = (value["story"], value["revision"], value["asset"], value["version"], value["use"])
+            if value["kind"] == "ref-show":
+                cite_expected[key] = ("ready", row["seq"], None)
+            elif value["kind"] == "ref-deny":
+                cite_expected[key] = ("denied", row["seq"], value["reason"])
+            else:
+                cite_expected[key] = ("revoked", row["seq"], value["reason"])
+        except (Problem, TypeError, KeyError):
+            issues.append({"seq": row["seq"], "reason": "citation_payload"})
+    cite_current = {}
+    for row in db.execute("SELECT * FROM cite_shelf"):
+        key = (row["story"], row["story_revision"], row["asset"], row["version"], row["use"])
+        cite_current[key] = (row["state"], row["event"], row["reason"])
+    if cite_current != cite_expected:
+        issues.append({"reason": "cite_projection", "expected": len(cite_expected), "current": len(cite_current)})
     return {"ok": structural and not issues, "sqlite": structural, "through": last, "issues": issues[:80],
-            "stories": len(current)}
+            "stories": len(current), "citations": len(cite_current)}

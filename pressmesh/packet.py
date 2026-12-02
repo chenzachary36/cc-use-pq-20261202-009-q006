@@ -8,6 +8,15 @@ MAX_BATCH = 18
 LEASE = 300
 SKEW = 30
 
+ITEM_KINDS = {"show", "hide", "ref-show", "ref-deny", "ref-hide"}
+HIDE_REASONS = {"grant_revoked", "window_ended", "asset_retracted",
+                "revision_superseded", "body_unavailable"}
+DENY_REASONS = {"no_grant", "audience", "grant_future", "grant_revoked",
+                "grant_expired", "asset_pending", "asset_retracted"}
+REF_USE_MAX = 120
+ASSET_CONTENT_MAX = 4000
+MAX_REFS = 8
+
 
 def envelope(key, purpose, value):
     return {"value": value, "proof": sign(key, purpose, value)}
@@ -51,22 +60,67 @@ def base(value):
     number(value["epoch"], "代次", 1)
 
 
+def ref_descriptor(value):
+    if not isinstance(value, dict):
+        fail("fields", "引用须为对象")
+    fields(value, ("asset", "version", "use"))
+    ident(value["asset"], "资料编号")
+    number(value["version"], "资料版本", 1, MAX_SEQ)
+    text(value["use"], "资料用途", REF_USE_MAX)
+    return {"asset": value["asset"], "version": value["version"], "use": value["use"]}
+
+
+def refs_list(value):
+    if value is None:
+        return []
+    if not isinstance(value, list) or len(value) > MAX_REFS:
+        fail("fields", "每条简报最多引用 %d 个资料版本" % MAX_REFS)
+    result = [ref_descriptor(item) for item in value]
+    if len({(item["asset"], item["version"], item["use"]) for item in result}) != len(result):
+        fail("fields", "同一简报版本不得重复引用同一资料版本及用途")
+    return result
+
+
 def item(value):
     if value is None:
         return
     if not isinstance(value, dict):
         fail("fields", "投递内容须为对象")
-    kind = choose(value.get("kind"), {"show", "hide"}, "变更类型")
+    kind = choose(value.get("kind"), ITEM_KINDS, "变更类型")
     base_fields = ("kind", "story", "revision")
-    fields(value, base_fields + ("session", "title", "body", "released", "until") if kind == "show" else base_fields)
-    ident(value["story"])
-    number(value["revision"], "版本", 1, MAX_SEQ)
     if kind == "show":
+        fields(value, base_fields + ("session", "title", "body", "released", "until"), ("refs",))
+        ident(value["story"])
+        number(value["revision"], "版本", 1, MAX_SEQ)
         ident(value["session"])
         text(value["title"], "标题", 120)
         text(value["body"], "正文", 3200)
         released = number(value["released"], "发布时间")
         number(value["until"], "授予截止", released + 1)
+        refs_list(value.get("refs", []))
+    elif kind == "hide":
+        fields(value, base_fields)
+        ident(value["story"])
+        number(value["revision"], "版本", 1, MAX_SEQ)
+    elif kind == "ref-show":
+        fields(value, base_fields + ("asset", "version", "use", "title", "content", "released", "until"))
+        ident(value["story"], "简报编号")
+        number(value["revision"], "简报版本", 1, MAX_SEQ)
+        ident(value["asset"], "资料编号")
+        number(value["version"], "资料版本", 1, MAX_SEQ)
+        text(value["use"], "资料用途", REF_USE_MAX)
+        text(value["title"], "资料标题", 120)
+        text(value["content"], "资料内容", ASSET_CONTENT_MAX)
+        released = number(value["released"], "资料发布时间")
+        number(value["until"], "资料授予截止", released + 1)
+    else:
+        fields(value, base_fields + ("asset", "version", "use", "reason"))
+        ident(value["story"], "简报编号")
+        number(value["revision"], "简报版本", 1, MAX_SEQ)
+        ident(value["asset"], "资料编号")
+        number(value["version"], "资料版本", 1, MAX_SEQ)
+        text(value["use"], "资料用途", REF_USE_MAX)
+        choose(value["reason"], HIDE_REASONS if kind == "ref-hide" else DENY_REASONS, "资料变更原因")
 
 
 def frame(raw):
@@ -102,27 +156,73 @@ def batch(key, raw, at):
         proof = frame(entry)
         if entry["link"]["sequence"] != offset or entry["link"]["previous"] != parent:
             fail("batch_chain", "批内链路不连续")
-        if entry["item"] is not None and entry["item"]["kind"] == "show" and (
+        if entry["item"] is not None and entry["item"]["kind"] in ("show", "ref-show") and (
             entry["item"]["released"] > value["at"] or entry["item"]["until"] <= value["at"]
         ):
-            fail("batch_window", "该正文在签收文件产生时没有有效刊发权")
+            fail("batch_window", "该正文或资料在签收文件产生时没有有效刊发权")
         parent = proof
     if parent != digest(value["head"]):
         fail("batch_chain", "批次末端摘要不一致")
     return value
 
 
-def acknowledgement(key, code, epoch, at, packet_hash, through, head, applied_from):
-    return envelope(key, "ack", {"format": 1, "desk": code, "epoch": epoch, "at": at,
-                                 "packet": packet_hash, "through": through, "head": head, "applied_from": applied_from})
+def build_manifest(frames, applied_from):
+    """列出本次实际新应用的业务条目，作为签收时确认的正文与资料坐标。"""
+    manifest = []
+    for one in frames:
+        seq = one["link"]["sequence"]
+        item = one["item"]
+        if seq <= applied_from or item is None:
+            continue
+        kind = item["kind"]
+        entry = {"seq": seq, "hash": hash_of(item),
+                 "kind": "body" if kind == "show" else ("asset" if kind == "ref-show" else kind),
+                 "story": item["story"], "revision": item["revision"]}
+        if kind in ("ref-show", "ref-hide", "ref-deny"):
+            entry.update({"asset": item["asset"], "version": item["version"], "use": item["use"]})
+        manifest.append(entry)
+    return manifest
+
+
+def acknowledgement(key, code, epoch, at, packet_hash, through, head, applied_from, manifest=None):
+    value = {"format": 1, "desk": code, "epoch": epoch, "at": at,
+             "packet": packet_hash, "through": through, "head": head, "applied_from": applied_from}
+    if manifest:
+        value["manifest"] = manifest
+    return envelope(key, "ack", value)
+
+
+def manifest_entry(value):
+    if not isinstance(value, dict):
+        fail("fields", "签收清单条目须为对象")
+    fields(value, ("seq", "hash", "kind", "story", "revision"),
+           ("asset", "version", "use"))
+    number(value["seq"], "确认序号", 1, MAX_SEQ)
+    digest(value["hash"])
+    ident(value["story"], "简报编号")
+    number(value["revision"], "简报版本", 1, MAX_SEQ)
+    choose(value["kind"], {"body", "asset", "hide", "ref-hide", "ref-deny"}, "签收类型")
+    if value["kind"] == "asset":
+        ident(value["asset"], "资料编号")
+        number(value["version"], "资料版本", 1, MAX_SEQ)
+        text(value["use"], "资料用途", REF_USE_MAX)
+    return value
 
 
 def ack_value(key, raw):
     value = authenticate(key, "ack", raw)
-    fields(value, ("format", "desk", "epoch", "at", "packet", "through", "head", "applied_from"))
+    fields(value, ("format", "desk", "epoch", "at", "packet", "through", "head", "applied_from"),
+           ("manifest",))
     base(value)
     digest(value["packet"])
     digest(value["head"])
     number(value["through"], "确认水位", 0, MAX_SEQ)
     number(value["applied_from"], "应用起点", 0, value["through"])
+    if "manifest" in value:
+        if not isinstance(value["manifest"], list) or len(value["manifest"]) > MAX_BATCH:
+            fail("fields", "签收清单范围不符")
+        value["manifest"] = [manifest_entry(entry) for entry in value["manifest"]]
+        seqs = [entry["seq"] for entry in value["manifest"]]
+        if len(seqs) != len(set(seqs)):
+            fail("fields", "签收清单序号重复")
     return value

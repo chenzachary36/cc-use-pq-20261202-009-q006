@@ -1,7 +1,7 @@
 """编写、独立复核发布版本，并冻结撤回历史。"""
 
 from ..format import audience_list, canonical, fail, fields, hash_of, hidden, ident, number, page, parse, text
-from . import agenda
+from . import agenda, citations as cite_domain
 from .registry import require
 
 MAX_DELAY = 30 * 86400
@@ -24,11 +24,13 @@ def stripped(row):
 
 def draft(db, person, at, raw, audit):
     require(person, "editor")
-    fields(raw, ("story", "session", "title", "body", "audiences", "embargo"), ("base",))
+    fields(raw, ("story", "session", "title", "body", "audiences", "embargo"), ("base", "references"))
     code = ident(raw["story"])
     event = agenda.active_session(db, raw["session"])
     title, body = text(raw["title"], "标题", 120), text(raw["body"], "正文", 3200)
     recipients = audience_list(raw["audiences"])
+    references = cite_domain.normalize_refs(raw.get("references"))
+    cite_domain.ensure_targets(db, references)
     embargo = number(raw["embargo"], "可发布时刻", at, at + MAX_DELAY)
     previous = db.execute("SELECT * FROM stories WHERE code=?", (code,)).fetchone()
     if previous:
@@ -52,10 +54,13 @@ def draft(db, person, at, raw, audit):
         """INSERT INTO revisions(story,revision,title,body,audiences,embargo,created,state)
            VALUES(?,?,?,?,?,?,?,'pending')""", (code, latest, title, body, canonical(recipients), embargo, at),
     )
+    cite_domain.save_refs(db, code, latest, references, at)
     audit.append(db, at, person.code, "draft_submitted", code,
                  {"revision": latest, "embargo": embargo, "audiences": recipients,
-                  "digest": hash_of({"title": title, "body": body, "embargo": embargo, "audiences": recipients})})
-    return {"story": code, "revision": latest, "state": "pending"}
+                  "references": references,
+                  "digest": hash_of({"title": title, "body": body, "embargo": embargo,
+                                     "audiences": recipients, "references": references})})
+    return {"story": code, "revision": latest, "state": "pending", "references": len(references)}
 
 
 def review(db, person, at, raw, audit):
@@ -113,7 +118,8 @@ def view(db, person, at, raw, audit):
     item = revision(db, row["code"], selected)
     if not item:
         hidden()
-    return {"story": dict(row), "revision": stripped(item)}
+    return {"story": dict(row), "revision": stripped(item),
+            "references": cite_domain.refs_for(db, row["code"], selected)}
 
 
 def listing(db, person, at, raw, audit):

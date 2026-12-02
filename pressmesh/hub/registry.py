@@ -93,6 +93,7 @@ def rotate(db, at, raw, audit):
     db.execute("UPDATE desks SET epoch=?,material=? WHERE code=?", (epoch, key, row["code"]))
     open_epoch(db, at, row["code"], epoch, key)
     db.execute("DELETE FROM projection WHERE desk=?", (row["code"],))
+    db.execute("DELETE FROM cite_projection WHERE desk=?", (row["code"],))
     audit.append(db, at, "registry", "desk_rotated", row["code"], {"epoch": epoch})
     return {"desk": row["code"], "epoch": epoch}
 
@@ -153,5 +154,6 @@ def restore_desk(db, at, raw, audit):
     db.execute("UPDATE desks SET active=1,epoch=?,material=? WHERE code=?", (version, key, prior["code"]))
     open_epoch(db, at, prior["code"], version, key)
     db.execute("DELETE FROM projection WHERE desk=?", (prior["code"],))
+    db.execute("DELETE FROM cite_projection WHERE desk=?", (prior["code"],))
     audit.append(db, at, "registry", "desk_restored", prior["code"], {"epoch": version})
     return {"desk": prior["code"], "epoch": version}

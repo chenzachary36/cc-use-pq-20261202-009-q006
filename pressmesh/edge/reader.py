@@ -40,6 +40,14 @@ class Edge:
         with self.store.transaction() as db:
             return shelf.view(db, self.at(), self.config, raw)
 
+    def citations(self, raw):
+        with self.store.transaction() as db:
+            return shelf.citation_listing(db, self.at(), self.config, raw)
+
+    def material(self, raw):
+        with self.store.transaction() as db:
+            return shelf.material_view(db, self.at(), self.config, raw)
+
     def check(self):
         from . import verify
         with self.store.transaction() as db:

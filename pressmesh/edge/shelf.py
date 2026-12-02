@@ -1,7 +1,8 @@
-"""核对记者站本机已落盘位置、可读租期和撤回。"""
+"""核对记者站本机已落盘位置、可读租期、简报正文与资料引用权限。"""
 
 from .. import packet
 from ..format import ZERO, canonical, fail, fields, hash_of, hidden, ident, number, page, parse
+from ..packet import REF_USE_MAX
 
 
 def endpoint(db):
@@ -23,6 +24,7 @@ def apply(db, at, config, raw):
         db.execute("DELETE FROM endpoint")
         db.execute("DELETE FROM seen")
         db.execute("DELETE FROM shelf")
+        db.execute("DELETE FROM cite_shelf")
         db.execute("DELETE FROM packet_receipts")
         db.execute("INSERT INTO endpoint VALUES(?,?,0,?,?,0,0,0)", (code, epoch, ZERO, ZERO))
         state = endpoint(db)
@@ -51,7 +53,8 @@ def apply(db, at, config, raw):
     until = value["until"] if value["through"] == value["tip"] else 0
     db.execute("UPDATE endpoint SET high=?,head=?,last_packet=?,serial=?,refreshed=?,read_until=? WHERE code=?",
                (value["through"], value["head"], checksum, value["serial"], value["at"], until, code))
-    result = packet.acknowledgement(key, code, epoch, at, checksum, value["through"], value["head"], high)
+    manifest = packet.build_manifest(value["frames"], high)
+    result = packet.acknowledgement(key, code, epoch, at, checksum, value["through"], value["head"], high, manifest)
     db.execute("INSERT INTO packet_receipts(checksum,through,packet_at,result,dispatched) VALUES(?,?,?,?,?)",
                (checksum, value["through"], value["at"], canonical(result), canonical(raw)))
     return result
@@ -65,15 +68,47 @@ def point(db, value):
 
 
 def project(db, item, seq):
-    if item["kind"] == "hide":
+    kind = item["kind"]
+    if kind == "hide":
         db.execute("DELETE FROM shelf WHERE story=?", (item["story"],))
         return
-    db.execute(
-        """INSERT INTO shelf VALUES(?,?,?,?,?,?,?,?)
-           ON CONFLICT(story) DO UPDATE SET session=excluded.session,revision=excluded.revision,event=excluded.event,
-           title=excluded.title,body=excluded.body,released=excluded.released,until=excluded.until""",
-        (item["story"], item["session"], item["revision"], seq, item["title"], item["body"], item["released"], item["until"]),
-    )
+    if kind == "show":
+        refs = canonical(item.get("refs", []))
+        db.execute(
+            """INSERT INTO shelf VALUES(?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(story) DO UPDATE SET session=excluded.session,revision=excluded.revision,event=excluded.event,
+               title=excluded.title,body=excluded.body,released=excluded.released,until=excluded.until,refs=excluded.refs""",
+            (item["story"], item["session"], item["revision"], seq, item["title"], item["body"],
+             item["released"], item["until"], refs),
+        )
+        return
+    key_args = (item["story"], item["revision"], item["asset"], item["version"], item["use"])
+    if kind == "ref-show":
+        db.execute(
+            """INSERT INTO cite_shelf(story,story_revision,asset,version,use,title,content,state,reason,
+                                      event,released,until)
+               VALUES(?,?,?,?,?,?,?, 'ready',NULL,?,?,?)
+               ON CONFLICT(story,story_revision,asset,version,use) DO UPDATE SET
+                 title=excluded.title,content=excluded.content,state='ready',reason=NULL,event=excluded.event,
+                 released=excluded.released,until=excluded.until""",
+            (*key_args, item["title"], item["content"], seq, item["released"], item["until"]),
+        )
+    elif kind == "ref-deny":
+        db.execute(
+            """INSERT INTO cite_shelf(story,story_revision,asset,version,use,state,reason,event)
+               VALUES(?,?,?,?,?, 'denied',?,?)
+               ON CONFLICT(story,story_revision,asset,version,use) DO UPDATE SET
+                 state='denied',reason=excluded.reason,event=excluded.event""",
+            (*key_args, item["reason"], seq),
+        )
+    elif kind == "ref-hide":
+        db.execute(
+            """INSERT INTO cite_shelf(story,story_revision,asset,version,use,state,reason,event)
+               VALUES(?,?,?,?,?, 'revoked',?,?)
+               ON CONFLICT(story,story_revision,asset,version,use) DO UPDATE SET
+                 state='revoked',reason=excluded.reason,event=excluded.event""",
+            (*key_args, item["reason"], seq),
+        )
 
 
 def status(db, at):
@@ -117,4 +152,106 @@ def view(db, at, config, raw):
     row = db.execute("SELECT * FROM shelf WHERE story=? AND released<=? AND until>?", (ident(raw["story"]), at, at)).fetchone()
     if row is None:
         hidden()
-    return dict(row)
+    result = dict(row)
+    result["refs"] = parse(row["refs"])
+    return result
+
+
+def citation_effective(row, at):
+    """把本机引用记录折算成站点可分辨的三种等待/无权/失效状态。"""
+    if row is None:
+        return "waiting", None
+    if row["state"] == "ready":
+        if row["released"] <= at < (row["until"] or 0):
+            return "ready", None
+        return "revoked", row["reason"] or "window_ended"
+    if row["state"] == "revoked":
+        return "revoked", row["reason"]
+    if row["state"] == "denied":
+        if row["reason"] in ("asset_pending", "grant_future"):
+            return "waiting", row["reason"]
+        return "denied", row["reason"]
+    return "waiting", row["reason"]
+
+
+def citation_states(db, at, story=None):
+    """汇总当前在手正文中声明的全部引用及其本机状态。"""
+    conditions = ["released<=?", "until>?"]
+    args = [at, at]
+    if story is not None:
+        conditions.append("story=?")
+        args.append(ident(story, "简报编号"))
+    rows = db.execute(
+        f"SELECT * FROM shelf WHERE {' AND '.join(conditions)} ORDER BY story,rowid", args,
+    ).fetchall()
+    items = []
+    summary = {"ready": 0, "waiting": 0, "denied": 0, "revoked": 0}
+    for shelf_row in rows:
+        for ref in parse(shelf_row["refs"]):
+            local = db.execute(
+                """SELECT * FROM cite_shelf WHERE story=? AND story_revision=? AND asset=? AND version=? AND use=?""",
+                (shelf_row["story"], shelf_row["revision"], ref["asset"], ref["version"], ref["use"]),
+            ).fetchone()
+            state, reason = citation_effective(local, at)
+            summary[state] += 1
+            items.append({"story": shelf_row["story"], "revision": shelf_row["revision"],
+                          "asset": ref["asset"], "version": ref["version"], "use": ref["use"],
+                          "state": state, "reason": reason,
+                          "title": local["title"] if local and local["title"] else None,
+                          "until": local["until"] if local else None})
+    return items, summary
+
+
+def citation_listing(db, at, config, raw):
+    check_config(db, config)
+    fields(raw, optional=("story", "limit"))
+    if not status(db, at)["readable"]:
+        fail("read_paused", "请获取最新已完整同步的投递批次")
+    size = number(raw.get("limit", 25), "引用条数", 1, 100)
+    items, summary = citation_states(db, at, raw.get("story"))
+    return {"items": items[:size], "count": len(items), "summary": summary}
+
+
+def material_view(db, at, config, raw):
+    check_config(db, config)
+    fields(raw, ("story", "asset"), ("version", "use"))
+    if not status(db, at)["readable"]:
+        fail("read_paused", "请获取最新已完整同步的投递批次")
+    story_code = ident(raw["story"], "简报编号")
+    asset_code = ident(raw["asset"], "资料编号")
+    wanted_version = number(raw["version"], "资料版本", 1) if raw.get("version") is not None else None
+    wanted_use = text_use(raw["use"]) if raw.get("use") else None
+    shelf_row = db.execute(
+        "SELECT * FROM shelf WHERE story=? AND released<=? AND until>?", (story_code, at, at),
+    ).fetchone()
+    if shelf_row is None:
+        hidden()
+    refs = parse(shelf_row["refs"])
+    candidates = [ref for ref in refs if ref["asset"] == asset_code
+                  and (wanted_version is None or wanted_version == ref["version"])
+                  and (wanted_use is None or wanted_use == ref["use"])]
+    if not candidates:
+        hidden()
+    if len(candidates) > 1:
+        fail("reference_ambiguous", "该简报引用了多个同名资料版本或用途，请指定 version 与 use")
+    ref = candidates[0]
+    local = db.execute(
+        """SELECT * FROM cite_shelf WHERE story=? AND story_revision=? AND asset=? AND version=? AND use=?""",
+        (story_code, shelf_row["revision"], ref["asset"], ref["version"], ref["use"]),
+    ).fetchone()
+    state, reason = citation_effective(local, at)
+    if state != "ready":
+        codes = {"waiting": ("material_waiting", "资料尚未到达或引用授权尚未生效，可继续查阅简报正文"),
+                 "denied": ("material_denied", "资料已发布，但本站未获得该条引用的使用许可"),
+                 "revoked": ("material_revoked", "该条引用的资料权限已取消或到期，不能从本简报导出")}
+        code, message = codes[state]
+        fail(code, message + (("（%s）" % reason) if reason else ""))
+    return {"story": story_code, "revision": shelf_row["revision"],
+            "asset": ref["asset"], "version": ref["version"], "use": ref["use"],
+            "title": local["title"], "content": local["content"],
+            "released": local["released"], "until": local["until"], "state": "ready"}
+
+
+def text_use(value):
+    from ..format import text as text_value
+    return text_value(value, "资料用途", REF_USE_MAX)

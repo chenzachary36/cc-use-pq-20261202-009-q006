@@ -95,9 +95,22 @@ def edge_options(commands):
     queue.add_argument("--session")
     queue.add_argument("--after")
     queue.add_argument("--limit", type=int, default=25)
+    citations = actions.add_parser("citations")
+    citations.add_argument("--story")
+    citations.add_argument("--limit", type=int, default=25)
+    references = actions.add_parser("references")
+    references.add_argument("--story")
+    references.add_argument("--limit", type=int, default=25)
     read = actions.add_parser("read")
     read.add_argument("story")
     read.add_argument("output", type=Path)
+    for name in ("asset", "material"):
+        asset = actions.add_parser(name)
+        asset.add_argument("story")
+        asset.add_argument("asset")
+        asset.add_argument("output", type=Path)
+        asset.add_argument("--version", type=int)
+        asset.add_argument("--use")
 
 
 def handle_hub(args):
@@ -155,6 +168,9 @@ def handle_edge(args):
     if args.action == "list":
         preferred = {key: getattr(args, key) for key in ("session", "after", "limit") if getattr(args, key) is not None}
         return edge.list(preferred)
+    if args.action in ("citations", "references"):
+        preferred = {key: getattr(args, key) for key in ("story", "limit") if getattr(args, key) is not None}
+        return edge.citations(preferred)
     files.reserve(args.output)
     if args.action == "request":
         result = edge.request(args.limit)
@@ -162,6 +178,9 @@ def handle_edge(args):
         result = edge.resume_ack(args.input)
     elif args.action == "read":
         result = edge.read({"story": args.story})
+    elif args.action in ("asset", "material"):
+        result = edge.material({"story": args.story, "asset": args.asset,
+                                "version": args.version, "use": args.use})
     else:
         result = edge.apply(files.load(args.input))
     return {"output": str(files.save(args.output, result))}

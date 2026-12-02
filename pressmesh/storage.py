@@ -38,6 +38,36 @@ CREATE TABLE revisions(
  state TEXT NOT NULL, reviewer TEXT REFERENCES people(code), approved INTEGER, reason TEXT,
  PRIMARY KEY(story,revision)
 );
+CREATE TABLE assets(
+ code TEXT PRIMARY KEY, title TEXT NOT NULL, author TEXT NOT NULL REFERENCES people(code),
+ revision INTEGER NOT NULL, live INTEGER, state TEXT NOT NULL
+);
+CREATE TABLE asset_versions(
+ asset TEXT NOT NULL REFERENCES assets(code), revision INTEGER NOT NULL, title TEXT NOT NULL,
+ content TEXT NOT NULL, embargo INTEGER NOT NULL, created INTEGER NOT NULL,
+ state TEXT NOT NULL, reviewer TEXT REFERENCES people(code), approved INTEGER, reason TEXT,
+ PRIMARY KEY(asset,revision)
+);
+CREATE TABLE citations(
+ story TEXT NOT NULL REFERENCES stories(code), revision INTEGER NOT NULL, ordinal INTEGER NOT NULL,
+ asset TEXT NOT NULL, version INTEGER NOT NULL, use TEXT NOT NULL, created INTEGER NOT NULL,
+ PRIMARY KEY(story,revision,ordinal),
+ UNIQUE(story,revision,asset,version,use),
+ FOREIGN KEY(story,revision) REFERENCES revisions(story,revision)
+);
+CREATE TABLE citation_grants(
+ story TEXT NOT NULL, revision INTEGER NOT NULL, asset TEXT NOT NULL, version INTEGER NOT NULL, use TEXT NOT NULL,
+ audiences BLOB NOT NULL, starts INTEGER NOT NULL, ends INTEGER NOT NULL,
+ granted_by TEXT NOT NULL, granted_at INTEGER NOT NULL, revoked INTEGER, reason TEXT,
+ PRIMARY KEY(story,revision,asset,version,use),
+ FOREIGN KEY(story,revision) REFERENCES revisions(story,revision)
+);
+CREATE TABLE cite_projection(
+ desk TEXT NOT NULL REFERENCES desks(code), story TEXT NOT NULL, revision INTEGER NOT NULL,
+ asset TEXT NOT NULL, version INTEGER NOT NULL, use TEXT NOT NULL,
+ mode TEXT NOT NULL, event INTEGER NOT NULL, until INTEGER, reason TEXT,
+ PRIMARY KEY(desk,story,revision,asset,version,use)
+);
 CREATE TABLE projection(
  desk TEXT NOT NULL REFERENCES desks(code), story TEXT NOT NULL REFERENCES stories(code),
  revision INTEGER NOT NULL, visible INTEGER NOT NULL, event INTEGER NOT NULL, until INTEGER, PRIMARY KEY(desk,story)
@@ -85,9 +115,17 @@ CREATE TABLE endpoint(code TEXT PRIMARY KEY, epoch INTEGER NOT NULL, high INTEGE
 CREATE TABLE seen(seq INTEGER PRIMARY KEY, digest TEXT NOT NULL, item BLOB NOT NULL);
 CREATE TABLE shelf(
  story TEXT PRIMARY KEY, session TEXT NOT NULL, revision INTEGER NOT NULL, event INTEGER NOT NULL,
- title TEXT NOT NULL, body TEXT NOT NULL, released INTEGER NOT NULL, until INTEGER NOT NULL
+ title TEXT NOT NULL, body TEXT NOT NULL, released INTEGER NOT NULL, until INTEGER NOT NULL,
+ refs TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX shelf_session ON shelf(session,story);
+CREATE TABLE cite_shelf(
+ story TEXT NOT NULL, story_revision INTEGER NOT NULL, asset TEXT NOT NULL, version INTEGER NOT NULL,
+ use TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', content TEXT, state TEXT NOT NULL, reason TEXT,
+ event INTEGER NOT NULL, released INTEGER NOT NULL DEFAULT 0, until INTEGER,
+ PRIMARY KEY(story,story_revision,asset,version,use)
+);
+CREATE INDEX cite_shelf_story ON cite_shelf(story,story_revision);
 CREATE TABLE packet_receipts(
  checksum TEXT PRIMARY KEY, through INTEGER NOT NULL, packet_at INTEGER NOT NULL, result BLOB NOT NULL, dispatched BLOB NOT NULL, reported INTEGER NOT NULL DEFAULT 0
 );

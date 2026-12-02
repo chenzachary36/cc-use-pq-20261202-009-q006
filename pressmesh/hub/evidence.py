@@ -36,8 +36,10 @@ def first_confirmation(db, desk, epoch, number, content):
         frame = sent["frames"][number - sent["from_seq"] - 1]
         if (frame["item"] is not None) != content:
             continue
+        manifest_entry = next((entry for entry in ack.get("manifest", []) if entry["seq"] == number), None)
         return {"packet": ack["packet"], "through": row["through"], "accepted": row["accepted"],
-                "edge_at": ack["at"], "ack_digest": hash_of({"value": ack, "proof": row["signature"]})}
+                "edge_at": ack["at"], "ack_digest": hash_of({"value": ack, "proof": row["signature"]}),
+                "manifest": manifest_entry}
     return None
 
 
@@ -45,8 +47,17 @@ def item_status(db, desk, epoch, row):
     original = parse(row["event"])["item"]
     visible = first_confirmation(db, desk, epoch, row["seq"], True)
     masked = first_confirmation(db, desk, epoch, row["seq"], False)
-    return {"sequence": row["seq"], "story": original["story"], "revision": original["revision"],
-            "kind": original["kind"], "hash": row["digest"], "confirmed_payload": visible, "confirmed_mask": masked}
+    status = {"sequence": row["seq"], "story": original["story"], "revision": original["revision"],
+              "kind": original["kind"], "hash": row["digest"], "confirmed_payload": visible, "confirmed_mask": masked}
+    if original["kind"] == "show":
+        status["references"] = original.get("refs", [])
+    elif original["kind"] in ("ref-show", "ref-deny", "ref-hide"):
+        status["reference"] = {key: original[key] for key in ("asset", "version", "use", "reason")
+                               if key in original}
+        if original["kind"] == "ref-show":
+            status["reference"]["title"] = original["title"]
+            status["reference"]["until"] = original["until"]
+    return status
 
 
 def progress(db, actor, at, raw, audit):

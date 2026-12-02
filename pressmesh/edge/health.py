@@ -50,5 +50,7 @@ def report(db, at, config, raw):
     size = number(raw.get("limit", 10), "本机确认条数", 1, 50)
     shelf.check_config(db, config)
     state = shelf.status(db, at)
+    citations, citation_summary = shelf.citation_states(db, at)
     return {"local": state, "read_reason": reading_reason(state, at),
-            "shelf": bounds(db, state, at), "unreported": confirmations(db, at, size)}
+            "shelf": bounds(db, state, at), "citations": {"items": citations, "summary": citation_summary},
+            "unreported": confirmations(db, at, size)}

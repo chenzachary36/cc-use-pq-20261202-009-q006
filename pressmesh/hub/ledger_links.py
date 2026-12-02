@@ -3,7 +3,8 @@
 from ..format import hash_of, parse
 
 KINDS = {"draft_submitted", "desk_enrolled", "desk_rotated", "desk_suspended", "desk_restored",
-         "packet_offered", "packet_confirmed", "story_retracted", "revision_live"}
+         "packet_offered", "packet_confirmed", "story_retracted", "revision_live",
+         "asset_draft_submitted", "asset_reviewed", "asset_live", "asset_retracted"}
 
 
 def issue(code, kind):
@@ -17,13 +18,16 @@ def record_events(db):
             continue
         detail = parse(row["detail"])
         keys = {"draft_submitted": "revision", "packet_offered": "digest",
-                "packet_confirmed": "packet", "revision_live": "revision"}
+                "packet_confirmed": "packet", "revision_live": "revision",
+                "asset_draft_submitted": "revision", "asset_reviewed": "revision",
+                "asset_live": "revision"}
         part = detail.get(keys.get(row["kind"], "epoch"))
         pair = row["kind"], row["subject"], part
         if pair in indexed:
             yield issue(row["subject"], "duplicate_" + row["kind"])
         indexed[pair] = (row, detail)
     yield from manuscripts(db, indexed)
+    yield from assets(db, indexed)
     yield from packets(db, indexed)
     yield from registrations(db, indexed)
     for kind, subject, _ in indexed:
@@ -33,7 +37,12 @@ def record_events(db):
 def manuscripts(db, indexed):
     for row in db.execute("SELECT * FROM revisions ORDER BY story,revision"):
         event = indexed.pop(("draft_submitted", row["story"], row["revision"]), None)
-        contents = {key: row[key] for key in ("title", "body", "embargo")} | {"audiences": parse(row["audiences"])}
+        references = [dict(r) for r in db.execute(
+            """SELECT asset,version,use FROM citations WHERE story=? AND revision=? ORDER BY ordinal""",
+            (row["story"], row["revision"]),
+        ).fetchall()]
+        contents = {key: row[key] for key in ("title", "body", "embargo")} | {
+            "audiences": parse(row["audiences"]), "references": references}
         if not event or event[0]["at"] != row["created"] or event[1]["digest"] != hash_of(contents):
             yield issue(row["story"], "altered_draft")
         live = indexed.pop(("revision_live", row["story"], row["revision"]), None)
@@ -46,6 +55,28 @@ def manuscripts(db, indexed):
         removal = indexed.pop(("story_retracted", row["code"], None), None)
         if not removal or removal[1]["revision"] != row["live"]:
             yield issue(row["code"], "untracked_retraction")
+
+
+def assets(db, indexed):
+    for row in db.execute("SELECT * FROM asset_versions ORDER BY asset,revision"):
+        event = indexed.pop(("asset_draft_submitted", row["asset"], row["revision"]), None)
+        contents = {key: row[key] for key in ("title", "content", "embargo")}
+        if not event or event[0]["at"] != row["created"] or event[1]["digest"] != hash_of(contents):
+            yield issue(row["asset"], "altered_asset_draft")
+        reviewed = indexed.pop(("asset_reviewed", row["asset"], row["revision"]), None)
+        if row["state"] in ("approved", "declined"):
+            if not reviewed or reviewed[1]["state"] != row["state"] or reviewed[0]["actor"] != row["reviewer"]:
+                yield issue(row["asset"], "asset_review_audit")
+        live = indexed.pop(("asset_live", row["asset"], row["revision"]), None)
+        if live and (row["state"] != "approved" or row["embargo"] > live[0]["at"]):
+            yield issue(row["asset"], "early_asset_live")
+        head = db.execute("SELECT live,state FROM assets WHERE code=?", (row["asset"],)).fetchone()
+        if head["live"] == row["revision"] and not live:
+            yield issue(row["asset"], "untracked_asset_live")
+    for row in db.execute("SELECT * FROM assets WHERE state='retracted'"):
+        removal = indexed.pop(("asset_retracted", row["code"], None), None)
+        if not removal:
+            yield issue(row["code"], "untracked_asset_retraction")
 
 
 def packets(db, indexed):

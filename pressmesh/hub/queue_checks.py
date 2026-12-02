@@ -25,6 +25,42 @@ def reviews(db):
                 or not story or story["session"] != payload["session"] or
                 (source["title"], source["body"], source["embargo"]) != (payload["title"], payload["body"], payload["released"])):
             yield issue(row["desk"], "source_revision", row["epoch"], row["seq"])
+        for ref in payload.get("refs", []):
+            saved = db.execute(
+                """SELECT 1 FROM citations WHERE story=? AND revision=? AND asset=? AND version=? AND use=?""",
+                (payload["story"], payload["revision"], ref["asset"], ref["version"], ref["use"]),
+            ).fetchone()
+            if saved is None:
+                yield issue(row["desk"], "citation_descriptor", row["epoch"], row["seq"])
+
+
+def reference_frames(db):
+    entries = db.execute(
+        """SELECT q.* FROM queue q
+           JOIN secrets s0 ON s0.desk=q.desk AND s0.epoch=q.epoch
+           ORDER BY q.desk,q.epoch,q.seq"""
+    )
+    for row in entries:
+        payload = parse(row["event"])["item"]
+        if payload is None or payload["kind"] not in ("ref-show", "ref-deny", "ref-hide"):
+            continue
+        citation = db.execute(
+            """SELECT 1 FROM citations WHERE story=? AND revision=? AND asset=? AND version=? AND use=?""",
+            (payload["story"], payload["revision"], payload["asset"],
+             payload["version"], payload["use"]),
+        ).fetchone()
+        if citation is None:
+            yield issue(row["desk"], "reference_citation", row["epoch"], row["seq"])
+            continue
+        if payload["kind"] == "ref-show":
+            source = db.execute(
+                "SELECT state,title,content,embargo FROM asset_versions WHERE asset=? AND revision=?",
+                (payload["asset"], payload["version"]),
+            ).fetchone()
+            if (not source or source["state"] != "approved"
+                    or (source["title"], source["content"], source["embargo"])
+                    != (payload["title"], payload["content"], payload["released"])):
+                yield issue(row["desk"], "reference_version", row["epoch"], row["seq"])
 
 
 def offers(db):

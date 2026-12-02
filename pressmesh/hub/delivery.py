@@ -98,6 +98,10 @@ def confirm(db, at, raw, audit):
         fail("ack_scope", "确认没有匹配的已发送范围")
     if ack["at"] < sent["created"] - packet.SKEW or ack["at"] >= parse(sent["payload"])["until"] or ack["at"] > at + packet.SKEW:
         fail("ack_time", "确认时点与可应用批次不符")
+    if "manifest" in ack:
+        expected_manifest = packet.build_manifest(parse(sent["payload"])["frames"], ack["applied_from"])
+        if ack["manifest"] != expected_manifest:
+            fail("ack_manifest", "签收清单与该批次实际应用的正文或资料不符")
     code, epoch, through = node["code"], node["epoch"], ack["through"]
     before = registry.channel(db, code, epoch)
     seen = db.execute(

@@ -4,7 +4,7 @@ import time
 
 from ..format import Problem, canonical, fail, hash_of, number, parse
 from ..storage import unit
-from . import agenda, audit, delivery, distribution, editorial, evidence, planning, registry, workboard
+from . import agenda, audit, delivery, distribution, editorial, evidence, planning, materials, registry, workboard
 
 MUTATIONS = {
     "create-session": agenda.create,
@@ -14,12 +14,27 @@ MUTATIONS = {
     "draft": editorial.draft,
     "review": editorial.review,
     "retract": editorial.retract,
+    "asset-draft": materials.draft,
+    "asset-review": materials.review,
+    "asset-retract": materials.retract,
+    "grant-citation": materials.grant_citation,
+    "revoke-citation": materials.revoke_citation,
+    # 同义命令名，便于按“资料/material”“引用/reference”词汇办理。
+    "material-draft": materials.draft,
+    "material-review": materials.review,
+    "material-retract": materials.retract,
+    "grant-reference": materials.grant_citation,
+    "authorize-citation": materials.grant_citation,
+    "revoke-reference": materials.revoke_citation,
 }
 LOOKUPS = {
     "list-sessions": agenda.list_sessions,
     "list-subscriptions": agenda.list_subscriptions,
     "list-stories": editorial.listing,
     "view-story": editorial.view,
+    "list-assets": materials.listing,
+    "view-asset": materials.view,
+    "citation-state": materials.citation_state,
     "channel-state": delivery.status,
     "activity": audit.listing,
     "desk-delivery": evidence.progress,
@@ -29,6 +44,9 @@ LOOKUPS = {
     "review-history": workboard.review_queue,
     "forecast-delivery": planning.forecast,
     "subscription-windows": planning.window_view,
+    "list-materials": materials.listing,
+    "view-material": materials.view,
+    "reference-state": materials.citation_state,
 }
 COMMANDS = MUTATIONS | LOOKUPS
 REGISTRY = {"add-actor": registry.add_actor, "set-actor": registry.set_actor,
